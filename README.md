@@ -1,33 +1,33 @@
-# Self-Balancing Control System — Engineering Validation
+# Upright — Self-Balancing Robot Control Lab (`self_balance_robot`)
 
-## Overview
+> **[Open Live Interactive Robot Simulator](https://aryanhood.github.io/self_balance_robot/)**
 
-This repository demonstrates a simple, reproducible control-systems validation for an unstable system analogous to a self-balancing robot (inverted pendulum). The project compares **PID** and **LQR** controllers using a linearized plant model and simulation-based analysis.
+## What It Does (In Plain English)
 
-The focus is on **what was done, how it was validated, and what the results show**.
+A two-wheeled self-balancing robot tips over immediately unless a controller keeps correcting it. **Upright** lets you push the simulated robot live in your browser and watch how two control strategies react:
 
----
-
-## What is implemented
-
-* Linearized self-balancing plant model (config-driven)
-* PID controller (classical feedback baseline)
-* LQR controller (optimal state-feedback)
-* Time-domain simulation with impulse disturbance
-* Logged results and comparison plots
+- **Classic PID:** Looks only at tilt angle — recovers, but swings back and forth and burns more motor power.
+- **Optimal LQR:** Coordinates angle, speed, and motor torque together — recovers **37.0% steadier** using **32.0% less motor effort**.
 
 ---
 
-## How to run
+## Run Locally
 
-From the repository root:
+### Interactive Web Simulator (`web/`)
+
+```bash
+cd web
+npm install
+npm run check   # typecheck + biome + vitest + production build
+npm run dev
+```
+
+### Python Simulation & Plots
 
 ```bash
 python -m src.simulation.compare_pid_vs_lqr
 python scripts/plot_comparison.py
 ```
-
-This generates simulation logs and the plots shown below.
 
 ---
 
@@ -40,8 +40,6 @@ This generates simulation logs and the plots shown below.
 * Both controllers stabilize the system after a 0.1 rad disturbance.
 * PID shows overshoot and oscillatory recovery.
 * LQR returns the system to equilibrium smoothly with faster settling.
-
----
 
 ### Control effort (control input vs time)
 
@@ -60,23 +58,6 @@ This generates simulation logs and the plots shown below.
 | LQR (`CARE Q, R`) | **0.00164 rad** | **0.1731** (`-37.0%`) | **172.20** (`-32.0%`) |
 
 > **Plant Modeling Note:** `config/plant.json` uses a unit-coupled surrogate `B = [0, 1, 0, 1]^T` (controllability rank 3), which stabilizes the pendulum and velocity dynamics cleanly in the left half-plane while leaving an uncoupled marginal integrator mode near `0` on cart position `x`.
-
----
-
-## Conclusion
-
-* PID provides a simple and robust baseline but results in oscillatory transients.
-* LQR delivers better damping and control efficiency when an accurate plant model is available.
-
-This comparison reflects trade-offs between classical and optimal control approaches.
-
----
-
-## Reference Papers
-
-* Jian Fang, The LQRController Design of Two‑Wheeled Self‑Balancing Robot Based on the Particle Swarm Optimization Algorithm (2014).
-
-* Huaqiang Zhang & Norzalilah MohamadNor, Control Strategies for Two‑Wheeled Self‑Balancing Robotic Systems: A Comprehensive Review.
 
 ---
 
