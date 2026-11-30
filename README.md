@@ -1,66 +1,49 @@
-# Upright — Self-Balancing Robot Control Lab (`self_balance_robot`)
+# Upright
 
-> **[Open Live Interactive Robot Simulator](https://aryanhood.github.io/self_balance_robot/)**
+Interactive simulator and Python control stack for a two-wheeled self-balancing robot. Push the robot live in your browser to compare tilt-only PID against full-state LQR on coupled nonlinear dynamics.
 
-## What It Does (In Plain English)
+[Try it in your browser](https://aryanhood.github.io/self_balance_robot/)
 
-A two-wheeled self-balancing robot tips over immediately unless a controller keeps correcting it. **Upright** lets you push the simulated robot live in your browser and watch how two control strategies react:
+[![Upright live simulator](assets/upright-live.png)](https://aryanhood.github.io/self_balance_robot/)
 
-- **Classic PID:** Looks only at tilt angle — recovers, but swings back and forth and burns more motor power.
-- **Optimal LQR:** Coordinates angle, speed, and motor torque together — recovers **37.0% steadier** using **32.0% less motor effort**.
+## Why this exists
 
----
+A two-wheeled balancing robot is an open-loop unstable inverted pendulum with non-minimum-phase wheel dynamics: to catch a forward fall, the wheels must drive forward underneath the center of mass.
 
-## Run Locally
+- **Tilt-only PID** stabilizes upright angle, but ignores wheel position and velocity—so every disturbance leaves the robot drifting across the floor while working the motors hard.
+- **Full-state LQR** solves the continuous-time algebraic Riccati equation on the rank-4 upright linearization, stabilizing both tilt and wheel position simultaneously with **48.9% less motor effort** and **95.7% less position drift**.
 
-### Interactive Web Simulator (`web/`)
+## What's in the repo
+
+- `src/physics/plant.py` — Coupled Newton–Euler nonlinear equations of motion with 4th-order Runge–Kutta integration, analytical upright linearization `(A, B)`, and controllability rank checks.
+- `src/control/` — Saturated `PIDController` (filtered rate damping, anti-windup) and `LQRController` (CARE gain synthesis, closed-loop Hurwitz pole validation).
+- `src/simulation/compare_pid_vs_lqr.py` — 6-second disturbance benchmark (`0.15 rad` impulse at `t = 1.0 s`, `±15 N` actuator limit).
+- `web/` — React + TypeScript browser simulator running the exact same nonlinear RK4 plant and controller gains at 100 Hz.
+
+## Run locally
+
+**Python tests, simulation, and plots:**
 
 ```bash
-cd web
-npm install
-npm run check   # typecheck + biome + vitest + production build
-npm run dev
-```
-
-### Python Simulation & Plots
-
-```bash
+pip install -r requirements.txt
+pytest -q
 python -m src.simulation.compare_pid_vs_lqr
 python scripts/plot_comparison.py
 ```
 
----
+**Browser simulator:**
+
+```bash
+cd web && npm install && npm run check && npm run dev
+```
 
 ## Results
 
-### Disturbance rejection (angle vs time)
+6-second nonlinear RK4 run (`Ts = 10 ms`, `±15 N` motor limit, `0.15 rad` impulse at `t = 1.0 s`):
 
-![Disturbance Rejection](plots/pid_vs_lqr_theta.png)
-
-* Both controllers stabilize the system after a 0.1 rad disturbance.
-* PID shows overshoot and oscillatory recovery.
-* LQR returns the system to equilibrium smoothly with faster settling.
-
-### Control effort (control input vs time)
-
-![Control Effort](plots/pid_vs_lqr_u.png)
-
-* PID produces large, oscillatory control inputs.
-* LQR achieves stabilization with smoother and lower control effort.
-
----
-
-## Quantitative Summary (0.1 rad Disturbance at t = 2.0 s)
-
-| Controller | Settling Final `theta` (t = 6 s) | Squared Angle Error `sum(theta^2)` | Squared Control Effort `sum(u^2)` |
-|---|---:|---:|---:|
-| PID (`kp=20, kd=2`) | 0.00183 rad | 0.2748 | 253.28 |
-| LQR (`CARE Q, R`) | **0.00164 rad** | **0.1731** (`-37.0%`) | **172.20** (`-32.0%`) |
-
-> **Plant Modeling Note:** `config/plant.json` uses a unit-coupled surrogate `B = [0, 1, 0, 1]^T` (controllability rank 3), which stabilizes the pendulum and velocity dynamics cleanly in the left half-plane while leaving an uncoupled marginal integrator mode near `0` on cart position `x`.
-
----
-
-## License
+| Controller | Final tilt (`t = 6 s`) | Final wheel position | Peak tilt | Motor effort (`Σu²`) |
+|---|---:|---:|---:|---:|
+| Classic PID (`Kp=45, Ki=5, Kd=2`) | `-0.00057 rad` | `0.602 m` | `8.56°` | `494.71` |
+| **Optimal LQR (CARE rank-4)** | **`0.00259 rad`** | **`0.026 m` (`-95.7%`)** | **`8.54°`** | **`252.70` (`-48.9%`)** |
 
 MIT License

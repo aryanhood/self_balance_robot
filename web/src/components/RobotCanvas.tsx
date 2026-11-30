@@ -1,4 +1,5 @@
 import type { ReactElement } from "react";
+import { FORCE_LIMIT_N } from "../lib/physics";
 
 interface RobotCanvasProps {
   title: string;
@@ -42,7 +43,7 @@ export function RobotCanvas({
       ? "border-teal-200 bg-teal-50 text-teal-800"
       : "border-indigo-200 bg-indigo-50 text-indigo-800";
 
-  const torquePct = Math.min(100, (Math.abs(uEffort) / 9) * 100);
+  const torquePct = Math.min(100, (Math.abs(uEffort) / FORCE_LIMIT_N) * 100);
 
   return (
     <div className="rounded-xl border border-[#E5E2D9] bg-white p-4 shadow-xs">
@@ -59,9 +60,18 @@ export function RobotCanvas({
           <p className="mt-0.5 text-xs text-stone-500">{subtitle}</p>
         </div>
 
-        <div className="text-right font-mono text-xs tabular-nums">
-          <div className="text-[10px] font-semibold uppercase text-stone-400">Motor Drive</div>
-          <div className="font-semibold text-stone-800">{uEffort.toFixed(2)} N</div>
+        <div className="flex items-center gap-4 text-right font-mono text-xs tabular-nums">
+          <div>
+            <div className="text-[10px] font-semibold uppercase text-stone-400">Position</div>
+            <div className="font-semibold text-stone-800">
+              {xMeters >= 0 ? "+" : ""}
+              {xMeters.toFixed(2)} m
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-semibold uppercase text-stone-400">Drive</div>
+            <div className="font-semibold text-stone-800">{uEffort.toFixed(1)} N</div>
+          </div>
         </div>
       </div>
 
@@ -72,7 +82,6 @@ export function RobotCanvas({
           role="img"
           aria-label={`${title} robot balance simulation`}
         >
-          {/* Drafting paper grid */}
           {Array.from({ length: 12 }, (_, idx) => {
             const x = idx * 40 + 20;
             return (
@@ -82,6 +91,17 @@ export function RobotCanvas({
           {[56, 106, 156].map((y) => (
             <line key={`gy-${y}`} x1={0} y1={y} x2={width} y2={y} stroke="#E8E4DA" strokeWidth="1" />
           ))}
+
+          {/* Origin marker at x = 0m */}
+          <line
+            x1={width / 2}
+            y1={groundY - 12}
+            x2={width / 2}
+            y2={groundY}
+            stroke="#EA580C"
+            strokeWidth="2"
+            strokeDasharray="3 3"
+          />
 
           {/* Ground floor & ruler ticks */}
           <rect x={0} y={groundY} width={width} height={height - groundY} fill="#EBE7DC" />
@@ -116,9 +136,7 @@ export function RobotCanvas({
 
           {/* Tilted Chassis & Pendulum Mast */}
           <g transform={`translate(${robotCx}, ${wheelCenterY}) rotate(${thetaDeg})`}>
-            {/* Mast */}
             <rect x={-7} y={-106} width={14} height={106} rx={6} fill={accentHex} />
-            {/* Top payload / IMU head */}
             <rect
               x={-22}
               y={-122}
@@ -130,12 +148,11 @@ export function RobotCanvas({
               strokeWidth="2.5"
             />
             <circle cx={0} cy={-110} r={4} fill={tipped ? "#DC2626" : "#EA580C"} />
-            {/* Center-of-mass stripes */}
             <line x1={-4} y1={-70} x2={4} y2={-70} stroke="#FFFFFF" strokeOpacity="0.6" strokeWidth="2" />
             <line x1={-4} y1={-56} x2={4} y2={-56} stroke="#FFFFFF" strokeOpacity="0.6" strokeWidth="2" />
           </g>
 
-          {/* Two-Wheeled Drive Hub (with rotating spokes) */}
+          {/* Two-Wheeled Drive Hub */}
           <g transform={`translate(${robotCx}, ${wheelCenterY}) rotate(${wheelSpinDeg})`}>
             <circle cx={0} cy={0} r={wheelRadius} fill="#292524" />
             <circle cx={0} cy={0} r={wheelRadius - 6} fill="#F5F5F4" stroke="#57534E" strokeWidth="1.5" />
@@ -190,9 +207,9 @@ export function RobotCanvas({
         )}
       </div>
 
-      {/* Motor torque bar */}
+      {/* Actuator utilization bar */}
       <div className="mt-2.5 flex items-center gap-2.5 text-xs">
-        <span className="w-20 shrink-0 text-[11px] font-medium text-stone-500">Motor Power</span>
+        <span className="w-24 shrink-0 text-[11px] font-medium text-stone-500">Motor Load</span>
         <div className="h-2 flex-1 overflow-hidden rounded-full bg-[#EFECE6]">
           <div
             className="h-full rounded-full transition-all duration-75"

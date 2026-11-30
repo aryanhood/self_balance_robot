@@ -1,8 +1,21 @@
 export type StateVec = [number, number, number, number]; // [x, xDot, theta, thetaDot]
 
 export const TS = 0.01;
+export const FORCE_LIMIT_N = 15.0;
 export const TIP_LIMIT_RAD = (45 * Math.PI) / 180;
 
+export const PLANT_PARAMS = {
+  MBaseKg: 0.8,
+  mBodyKg: 0.4,
+  comHeightM: 0.25,
+  bodyInertiaKgM2: 0.015,
+  wheelDamping: 0.15,
+  pitchDamping: 0.02,
+  gravity: 9.81,
+  forceLimitN: FORCE_LIMIT_N,
+} as const;
+
+// Analytical upright Jacobian linearization around theta = 0 (controllability rank 4)
 export const PLANT_A: readonly [
   readonly [number, number, number, number],
   readonly [number, number, number, number],
@@ -10,16 +23,18 @@ export const PLANT_A: readonly [
   readonly [number, number, number, number],
 ] = [
   [0, 1, 0, 0],
-  [0, -0.1, 9.81, 0],
+  [0, -0.15789473684210525, -2.581578947368421, 0.05263157894736841],
   [0, 0, 0, 1],
-  [0, 0, 9.81, 0],
+  [0, 0.3947368421052631, 30.978947368421053, -0.631578947368421],
 ];
 
-export const PLANT_B: readonly [number, number, number, number] = [0, 1.0, 0, 1.0];
+export const PLANT_B: readonly [number, number, number, number] = [
+  0, 1.0526315789473684, 0, -2.631578947368421,
+];
 
-// Verified exact CARE gain for config/plant.json and config/lqr.json (max diff < 3e-15 vs Python SciPy)
+// Exact SciPy CARE gain for config/plant.json and config/lqr.json (Q = diag(6, 5, 1000, 50), R = 1)
 export const DEFAULT_LQR_K: readonly [number, number, number, number] = [
-  1.82321586608884, 3.25149536132813, 73.81184384202425, 16.0,
+  -2.4494897427831632, -5.57475734438656, -60.64296988944469, -11.69651182302414,
 ];
 
 export interface PidConfig {
@@ -32,13 +47,20 @@ export interface PidConfig {
 }
 
 export const DEFAULT_PID_CONFIG: PidConfig = {
-  kp: 20.0,
-  ki: 0.0,
+  kp: 45.0,
+  ki: 5.0,
   kd: 2.0,
   derivFilterTau: 0.02,
-  outputLimits: [-9.0, 9.0],
+  outputLimits: [-FORCE_LIMIT_N, FORCE_LIMIT_N],
   integralLimits: [-0.5, 0.5],
 };
+
+export function clampForce(
+  u: number,
+  limits: readonly [number, number] = [-FORCE_LIMIT_N, FORCE_LIMIT_N],
+): number {
+  return Math.max(limits[0], Math.min(limits[1], u));
+}
 
 export class PIDController {
   kp: number;
@@ -49,8 +71,7 @@ export class PIDController {
   outputLimits: [number, number];
   integralLimits: [number, number];
   private integral = 0;
-  private lastError = 0;
-  private lastDeriv = 0;
+  private filteredRate = 0;
 
   constructor(cfg: PidConfig = DEFAULT_PID_CONFIG, dt = TS) {
     this.kp = cfg.kp;
@@ -64,43 +85,47 @@ export class PIDController {
 
   reset(): void {
     this.integral = 0;
-    this.lastError = 0;
-    this.lastDeriv = 0;
+    this.filteredRate = 0;
   }
 
   computeControl(x: StateVec): number {
     const theta = x[2];
-    const error = -theta;
-    this.integral += error * this.dt;
+    const thetaDot = x[3];
+    this.integral += theta * this.dt;
     this.integral = Math.max(this.integralLimits[0], Math.min(this.integralLimits[1], this.integral));
-    const rawDeriv = (error - this.lastError) / this.dt;
-    const alpha = this.tau / (this.tau + this.dt);
-    const deriv = alpha * this.lastDeriv + (1 - alpha) * rawDeriv;
-    let u = this.kp * error + this.ki * this.integral + this.kd * deriv;
-    u = Math.max(this.outputLimits[0], Math.min(this.outputLimits[1], u));
-    this.lastError = error;
-    this.lastDeriv = deriv;
-    return u;
+    const alpha = this.tau > 0 ? this.tau / (this.tau + this.dt) : 0;
+    this.filteredRate = alpha * this.filteredRate + (1 - alpha) * thetaDot;
+    const rawU = this.kp * theta + this.ki * this.integral + this.kd * this.filteredRate;
+    return clampForce(rawU, this.outputLimits);
   }
 }
 
+export function computeLqrControl(
+  x: StateVec,
+  gainK: readonly [number, number, number, number] = DEFAULT_LQR_K,
+  limits: readonly [number, number] = [-FORCE_LIMIT_N, FORCE_LIMIT_N],
+): number {
+  const rawU = -(gainK[0] * x[0] + gainK[1] * x[1] + gainK[2] * x[2] + gainK[3] * x[3]);
+  return clampForce(rawU, limits);
+}
+
 /**
- * Compute stabilizing LQR gains for custom Sandbox slider weights via finite-horizon
- * discrete-time Riccati recursion (exact CARE gain returned for factory defaults).
+ * Compute stabilizing full-state LQR gains for custom Sandbox slider weights via
+ * discrete-time Riccati recursion on the exact rank-4 linearized plant.
  */
-export function solveCareGain(balanceWeight = 2000, controlR = 0.5): [number, number, number, number] {
-  if (Math.abs(balanceWeight - 2000) < 1e-6 && Math.abs(controlR - 0.5) < 1e-6) {
+export function solveCareGain(balanceWeight = 1000, controlR = 1.0): [number, number, number, number] {
+  if (Math.abs(balanceWeight - 1000) < 1e-6 && Math.abs(controlR - 1.0) < 1e-6) {
     return [...DEFAULT_LQR_K];
   }
 
   const dt = 0.005;
-  const rVal = Math.max(0.05, controlR);
-  const Q = [100, 10, balanceWeight, 100];
+  const rVal = Math.max(0.1, controlR);
+  const Q = [6.0, 5.0, balanceWeight, 50.0];
   const Ad: number[][] = PLANT_A.map((row, i) => row.map((val, j) => (i === j ? 1 : 0) + dt * val));
   const Bd = PLANT_B.map((v) => dt * v);
 
   let P: number[][] = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
-  for (let iter = 0; iter < 600; iter += 1) {
+  for (let iter = 0; iter < 900; iter += 1) {
     const pb = [0, 0, 0, 0];
     for (let i = 0; i < 4; i += 1) {
       let s = 0;
@@ -159,71 +184,81 @@ export function solveCareGain(balanceWeight = 2000, controlR = 0.5): [number, nu
     }
     K[i] = btp / rVal;
   }
-  return K.every((v) => Number.isFinite(v)) && K[2] > 0 ? K : [...DEFAULT_LQR_K];
+  return K.every((v) => Number.isFinite(v)) && K[2] < 0 ? K : [...DEFAULT_LQR_K];
 }
 
-export function stepPlant(x: StateVec, u: number, dt = TS): StateVec {
-  const dx0 =
-    PLANT_A[0][0] * x[0] +
-    PLANT_A[0][1] * x[1] +
-    PLANT_A[0][2] * x[2] +
-    PLANT_A[0][3] * x[3] +
-    PLANT_B[0] * u;
-  const dx1 =
-    PLANT_A[1][0] * x[0] +
-    PLANT_A[1][1] * x[1] +
-    PLANT_A[1][2] * x[2] +
-    PLANT_A[1][3] * x[3] +
-    PLANT_B[1] * u;
-  const dx2 =
-    PLANT_A[2][0] * x[0] +
-    PLANT_A[2][1] * x[1] +
-    PLANT_A[2][2] * x[2] +
-    PLANT_A[2][3] * x[3] +
-    PLANT_B[2] * u;
-  const dx3 =
-    PLANT_A[3][0] * x[0] +
-    PLANT_A[3][1] * x[1] +
-    PLANT_A[3][2] * x[2] +
-    PLANT_A[3][3] * x[3] +
-    PLANT_B[3] * u;
+function derivatives(x: StateVec, forceN: number): StateVec {
+  const { MBaseKg, mBodyKg, comHeightM, bodyInertiaKgM2, wheelDamping, pitchDamping, gravity } = PLANT_PARAMS;
+  const pDot = x[1];
+  const theta = x[2];
+  const thetaDot = x[3];
+  const u = clampForce(forceN);
 
-  return [x[0] + dt * dx0, x[1] + dt * dx1, x[2] + dt * dx2, x[3] + dt * dx3];
+  const sinT = Math.sin(theta);
+  const cosT = Math.cos(theta);
+  const totalMass = MBaseKg + mBodyKg;
+  const ml = mBodyKg * comHeightM;
+  const inertiaPivot = bodyInertiaKgM2 + mBodyKg * comHeightM * comHeightM;
+
+  const denom = totalMass * inertiaPivot - ml * cosT * (ml * cosT);
+  const rhsTrans = u - wheelDamping * pDot + ml * thetaDot * thetaDot * sinT;
+  const rhsRot = ml * gravity * sinT - pitchDamping * thetaDot;
+
+  const pDdot = (inertiaPivot * rhsTrans - ml * cosT * rhsRot) / denom;
+  const thetaDdot = (-ml * cosT * rhsTrans + totalMass * rhsRot) / denom;
+  return [pDot, pDdot, thetaDot, thetaDdot];
 }
 
-export interface BenchmarkPoint {
-  t: number;
-  pidTheta: number;
-  pidU: number;
-  pidX: number;
-  lqrTheta: number;
-  lqrU: number;
-  lqrX: number;
+/** Advance coupled nonlinear two-wheeled inverted pendulum by dt using 4th-order Runge-Kutta. */
+export function stepPlant(x: StateVec, forceN: number, dt = TS): StateVec {
+  const u = clampForce(forceN);
+  const k1 = derivatives(x, u);
+  const s2: StateVec = [
+    x[0] + 0.5 * dt * k1[0],
+    x[1] + 0.5 * dt * k1[1],
+    x[2] + 0.5 * dt * k1[2],
+    x[3] + 0.5 * dt * k1[3],
+  ];
+  const k2 = derivatives(s2, u);
+  const s3: StateVec = [
+    x[0] + 0.5 * dt * k2[0],
+    x[1] + 0.5 * dt * k2[1],
+    x[2] + 0.5 * dt * k2[2],
+    x[3] + 0.5 * dt * k2[3],
+  ];
+  const k3 = derivatives(s3, u);
+  const s4: StateVec = [x[0] + dt * k3[0], x[1] + dt * k3[1], x[2] + dt * k3[2], x[3] + dt * k3[3]];
+  const k4 = derivatives(s4, u);
+  return [
+    x[0] + (dt / 6) * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]),
+    x[1] + (dt / 6) * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]),
+    x[2] + (dt / 6) * (k1[2] + 2 * k2[2] + 2 * k3[2] + k4[2]),
+    x[3] + (dt / 6) * (k1[3] + 2 * k2[3] + 2 * k3[3] + k4[3]),
+  ];
 }
 
 export interface ControllerMetrics {
   finalThetaRad: number;
+  finalPositionM: number;
   sumThetaSq: number;
   sumUSq: number;
   maxTiltDeg: number;
 }
 
 export interface StandardBenchmarkResult {
-  series: BenchmarkPoint[];
+  steps: number;
   pid: ControllerMetrics;
   lqr: ControllerMetrics;
-  angleReductionPct: number;
   effortReductionPct: number;
+  driftReductionPct: number;
 }
 
 export function runStandardBenchmark(): StandardBenchmarkResult {
   const pid = new PIDController(DEFAULT_PID_CONFIG, TS);
-  const lqrK = DEFAULT_LQR_K;
   let xPid: StateVec = [0, 0, 0, 0];
   let xLqr: StateVec = [0, 0, 0, 0];
 
   const steps = Math.round(6.0 / TS);
-  const series: BenchmarkPoint[] = [];
 
   let pidSumTh2 = 0;
   let pidSumU2 = 0;
@@ -235,13 +270,13 @@ export function runStandardBenchmark(): StandardBenchmarkResult {
 
   for (let k = 0; k < steps; k += 1) {
     const t = k * TS;
-    if (Math.abs(t - 2.0) < TS / 2) {
-      xPid = [xPid[0], xPid[1], xPid[2] + 0.1, xPid[3]];
-      xLqr = [xLqr[0], xLqr[1], xLqr[2] + 0.1, xLqr[3]];
+    if (Math.abs(t - 1.0) < TS / 2) {
+      xPid = [xPid[0], xPid[1], xPid[2] + 0.15, xPid[3]];
+      xLqr = [xLqr[0], xLqr[1], xLqr[2] + 0.15, xLqr[3]];
     }
 
     const uPid = pid.computeControl(xPid);
-    const uLqr = -(lqrK[0] * xLqr[0] + lqrK[1] * xLqr[1] + lqrK[2] * xLqr[2] + lqrK[3] * xLqr[3]);
+    const uLqr = computeLqrControl(xLqr, DEFAULT_LQR_K);
 
     xPid = stepPlant(xPid, uPid, TS);
     xLqr = stepPlant(xLqr, uLqr, TS);
@@ -253,37 +288,28 @@ export function runStandardBenchmark(): StandardBenchmarkResult {
     lqrSumTh2 += xLqr[2] * xLqr[2];
     lqrSumU2 += uLqr * uLqr;
     lqrMaxDeg = Math.max(lqrMaxDeg, Math.abs((xLqr[2] * 180) / Math.PI));
-
-    series.push({
-      t,
-      pidTheta: xPid[2],
-      pidU: uPid,
-      pidX: xPid[0],
-      lqrTheta: xLqr[2],
-      lqrU: uLqr,
-      lqrX: xLqr[0],
-    });
   }
 
-  const last = series[series.length - 1];
-  const angleReductionPct = ((pidSumTh2 - lqrSumTh2) / pidSumTh2) * 100;
   const effortReductionPct = ((pidSumU2 - lqrSumU2) / pidSumU2) * 100;
+  const driftReductionPct = ((Math.abs(xPid[0]) - Math.abs(xLqr[0])) / Math.abs(xPid[0])) * 100;
 
   return {
-    series,
+    steps,
     pid: {
-      finalThetaRad: last?.pidTheta ?? 0,
+      finalThetaRad: xPid[2],
+      finalPositionM: xPid[0],
       sumThetaSq: pidSumTh2,
       sumUSq: pidSumU2,
       maxTiltDeg: pidMaxDeg,
     },
     lqr: {
-      finalThetaRad: last?.lqrTheta ?? 0,
+      finalThetaRad: xLqr[2],
+      finalPositionM: xLqr[0],
       sumThetaSq: lqrSumTh2,
       sumUSq: lqrSumU2,
       maxTiltDeg: lqrMaxDeg,
     },
-    angleReductionPct,
     effortReductionPct,
+    driftReductionPct,
   };
 }

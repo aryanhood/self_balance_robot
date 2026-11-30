@@ -1,12 +1,14 @@
-"""Control-theoretic stability and disturbance-rejection invariants for PID vs. LQR."""
+"""Physical and control-theoretic invariants for the two-wheeled balancing robot."""
 
 from __future__ import annotations
 
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -14,60 +16,76 @@ if str(ROOT) not in sys.path:
 
 from src.control.lqr import LQRController
 from src.control.pid import PIDController
+from src.physics.plant import InvertedPendulumPlant, PlantParams
+from src.simulation.compare_pid_vs_lqr import run_comparison, simulate_impulse
 
 
-def _load_json(path: Path) -> dict[str, object]:
-    return json.loads(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+def _load_json(path: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return data
 
 
-def _simulate_impulse(
-    controller: PIDController | LQRController, a: np.ndarray, b: np.ndarray, ts: float
-) -> tuple[np.ndarray, np.ndarray]:
-    x = np.zeros((4, 1), dtype=np.float64)
-    thetas: list[float] = []
-    controls: list[float] = []
-    for k in range(int(6.0 / ts)):
-        t = k * ts
-        if abs(t - 2.0) < ts / 2.0:
-            x[2, 0] += 0.1
-        u = np.asarray(controller.compute_control(x.flatten()), dtype=np.float64).reshape(1, 1)
-        x = x + ts * (a @ x + b @ u)
-        thetas.append(float(x[2, 0]))
-        controls.append(float(u[0, 0]))
-    return np.asarray(thetas), np.asarray(controls)
+def test_plant_is_controllable_unstable_and_physically_consistent() -> None:
+    params = PlantParams.from_json(ROOT / "config" / "plant.json")
+    plant = InvertedPendulumPlant(params)
+    a, b = plant.linearize()
+
+    assert plant.controllability_rank() == 4
+    open_poles = plant.open_loop_poles()
+    assert float(np.max(np.real(open_poles))) > 4.0, "Upright inverted pendulum must be open-loop unstable"
+
+    # Pushing wheels forward (+u) at upright equilibrium must accelerate the chassis backward (ddtheta < 0)
+    deriv = plant.derivatives(np.zeros(4, dtype=np.float64), force_n=5.0)
+    assert deriv[1] > 0.0
+    assert deriv[3] < 0.0
+    assert b[1, 0] > 0.0
+    assert b[3, 0] < 0.0
 
 
-def test_open_loop_unstable_and_lqr_stabilizes_pendulum_modes() -> None:
-    plant = _load_json(ROOT / "config" / "plant.json")
-    lqr_cfg = _load_json(ROOT / "config" / "lqr.json")
-    a = np.asarray(plant["A"], dtype=np.float64)
-    b = np.asarray(plant["B"], dtype=np.float64)
+def test_lqr_stabilizes_all_four_closed_loop_modes() -> None:
+    params = PlantParams.from_json(ROOT / "config" / "plant.json")
+    plant = InvertedPendulumPlant(params)
+    a, b = plant.linearize()
+    lqr = LQRController.from_config(a, b, _load_json(ROOT / "config" / "lqr.json"))
 
-    open_poles = np.linalg.eigvals(a)
-    assert float(np.max(np.real(open_poles))) > 3.0, "Open-loop inverted pendulum must have unstable RHP pole"
-
-    ctrl = LQRController.from_config(a, b, lqr_cfg)
-    closed_poles = np.linalg.eigvals(a - b @ ctrl.K)
-    real_parts = np.sort(np.real(closed_poles))
-    # All controllable modes (rank 3 due to shared unit input channel on v and theta_dot) lie in open LHP
-    assert float(np.max(real_parts)) < 1e-9
-    assert int(np.sum(real_parts < -0.05)) == 3
+    closed_poles = lqr.closed_loop_poles()
+    assert np.all(np.real(closed_poles) < -0.5)
 
 
-def test_lqr_achieves_lower_effort_and_tighter_settling_than_pid() -> None:
-    plant = _load_json(ROOT / "config" / "plant.json")
-    pid_cfg = _load_json(ROOT / "config" / "pid.json")
-    lqr_cfg = _load_json(ROOT / "config" / "lqr.json")
-    a = np.asarray(plant["A"], dtype=np.float64)
-    b = np.asarray(plant["B"], dtype=np.float64)
-    ts = float(plant["sampling_time"])  # type: ignore[arg-type]
+def test_lqr_rejects_uncontrollable_plant() -> None:
+    a = np.array([[0.0, 1.0], [0.0, 0.0]])
+    b = np.array([[0.0], [0.0]])
+    with pytest.raises(ValueError, match="not fully controllable"):
+        LQRController(a, b, np.eye(2), np.eye(1))
 
-    pid = PIDController.from_config(pid_cfg, ts)
-    lqr = LQRController.from_config(a, b, lqr_cfg)
 
-    th_pid, u_pid = _simulate_impulse(pid, a, b, ts)
-    th_lqr, u_lqr = _simulate_impulse(lqr, a, b, ts)
+def test_lqr_uses_less_effort_and_eliminates_wheel_drift_under_nonlinear_rk4() -> None:
+    pid_run, lqr_run = run_comparison(ROOT / "config")
+    limit = PlantParams.from_json(ROOT / "config" / "plant.json").force_limit_n
 
-    assert abs(th_lqr[-1]) < abs(th_pid[-1]) < 0.01
-    assert float(np.sum(u_lqr**2)) < float(np.sum(u_pid**2))
-    assert float(np.sum(th_lqr**2)) < float(np.sum(th_pid**2))
+    # Both controllers respect the exact same actuator saturation limits
+    assert float(np.max(np.abs(pid_run.forces_n))) <= limit + 1e-12
+    assert float(np.max(np.abs(lqr_run.forces_n))) <= limit + 1e-12
+
+    # Both stay upright and settle close to vertical
+    assert pid_run.max_tilt_deg < 15.0
+    assert lqr_run.max_tilt_deg < 15.0
+    assert abs(pid_run.final_angle_rad) < 0.01
+    assert abs(lqr_run.final_angle_rad) < 0.01
+
+    # Full-state LQR cuts motor effort and returns the wheelbase to its starting mark
+    assert lqr_run.sum_effort_sq < 0.7 * pid_run.sum_effort_sq
+    assert abs(lqr_run.final_position_m) < 0.05
+    assert abs(pid_run.final_position_m) > 0.4
+
+
+def test_controllers_recover_from_hard_nonlinear_shove() -> None:
+    params = PlantParams.from_json(ROOT / "config" / "plant.json")
+    plant = InvertedPendulumPlant(params)
+    a, b = plant.linearize()
+    lqr = LQRController.from_config(a, b, _load_json(ROOT / "config" / "lqr.json"))
+
+    run = simulate_impulse(plant, lqr, duration_s=6.0, impulse_time_s=0.5, impulse_rad=0.25)
+    assert run.max_tilt_deg < 20.0
+    assert abs(run.final_angle_rad) < 0.01
+    assert abs(run.final_position_m) < 0.08

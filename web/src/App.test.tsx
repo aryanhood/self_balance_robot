@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import App from "./App";
 
 describe("Upright Self-Balancing Lab", () => {
-  it("renders side-by-side race, switches to sandbox and 6-second lab test", () => {
+  it("renders side-by-side comparison, switches to gain tuning and 6s benchmark", () => {
     render(<App />);
     expect(screen.getByText("Upright")).toBeInTheDocument();
     expect(screen.getByText("Classic PID Controller")).toBeInTheDocument();
@@ -11,12 +11,12 @@ describe("Upright Self-Balancing Lab", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Push Left/i }));
 
-    fireEvent.click(screen.getByRole("button", { name: /Interactive Sandbox/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Tune Gains/i }));
     expect(screen.getByText(/Tune Controller Behavior/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /6-Second Lab Test/i }));
+    fireEvent.click(screen.getByRole("button", { name: /6s Benchmark/i }));
     expect(screen.getByText(/6-Second Disturbance Benchmark/i)).toBeInTheDocument();
-    expect(screen.getByText(/-37\.0%/)).toBeInTheDocument();
-    expect(screen.getByText(/-32\.0%/)).toBeInTheDocument();
+    expect(screen.getByText(/-95\.7%/)).toBeInTheDocument();
+    expect(screen.getByText(/-48\.9%/)).toBeInTheDocument();
   });
 });
