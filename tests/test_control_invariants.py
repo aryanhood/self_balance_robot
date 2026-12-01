@@ -1,4 +1,4 @@
-"""Physical and control-theoretic invariants for the two-wheeled balancing robot."""
+"""Physical, control-theoretic, and hardware-impairment invariants for Upright."""
 
 from __future__ import annotations
 
@@ -14,9 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.control.estimator import LQGController, StateKalmanFilter
 from src.control.lqr import LQRController
-from src.control.pid import PIDController
 from src.physics.plant import InvertedPendulumPlant, PlantParams
+from src.physics.sensors import HardwareSensorModel, SensorConfig
 from src.simulation.compare_pid_vs_lqr import run_comparison, simulate_impulse
 
 
@@ -28,7 +29,7 @@ def _load_json(path: Path) -> dict[str, Any]:
 def test_plant_is_controllable_unstable_and_physically_consistent() -> None:
     params = PlantParams.from_json(ROOT / "config" / "plant.json")
     plant = InvertedPendulumPlant(params)
-    a, b = plant.linearize()
+    _, b = plant.linearize()
 
     assert plant.controllability_rank() == 4
     open_poles = plant.open_loop_poles()
@@ -50,6 +51,17 @@ def test_lqr_stabilizes_all_four_closed_loop_modes() -> None:
 
     closed_poles = lqr.closed_loop_poles()
     assert np.all(np.real(closed_poles) < -0.5)
+
+
+def test_discrete_dlqr_and_kalman_filter_are_schur_stable() -> None:
+    params = PlantParams.from_json(ROOT / "config" / "plant.json")
+    plant = InvertedPendulumPlant(params)
+    ad, bd = plant.discretize()
+    dlqr = LQRController.from_config(ad, bd, _load_json(ROOT / "config" / "lqr.json"), discrete=True)
+    kf = StateKalmanFilter(ad, bd)
+
+    assert float(np.max(np.abs(dlqr.closed_loop_poles()))) < 0.999
+    assert float(np.max(np.abs(kf.observer_poles()))) < 0.999
 
 
 def test_lqr_rejects_uncontrollable_plant() -> None:
@@ -89,3 +101,57 @@ def test_controllers_recover_from_hard_nonlinear_shove() -> None:
     assert run.max_tilt_deg < 20.0
     assert abs(run.final_angle_rad) < 0.01
     assert abs(run.final_position_m) < 0.08
+
+
+def test_lqg_survives_noisy_imu_gyro_bias_delay_deadband_and_mass_mismatch() -> None:
+    nominal = PlantParams.from_json(ROOT / "config" / "plant.json")
+    nominal_plant = InvertedPendulumPlant(nominal)
+    ad, bd = nominal_plant.discretize()
+    dlqr = LQRController.from_config(ad, bd, _load_json(ROOT / "config" / "lqr.json"), discrete=True)
+    kf = StateKalmanFilter(ad, bd)
+    lqg = LQGController(kf, dlqr)
+
+    # True robot is 15% heavier with 5% higher CoM than the controller's nominal model
+    mismatched_plant = InvertedPendulumPlant(
+        PlantParams(
+            M_base_kg=nominal.M_base_kg,
+            m_body_kg=nominal.m_body_kg * 1.15,
+            com_height_m=nominal.com_height_m * 1.05,
+            body_inertia_kg_m2=nominal.body_inertia_kg_m2 * 1.15,
+            wheel_damping_n_s_m=nominal.wheel_damping_n_s_m,
+            pitch_damping_n_m_s_rad=nominal.pitch_damping_n_m_s_rad,
+            gravity_m_s2=nominal.gravity_m_s2,
+            force_limit_n=nominal.force_limit_n,
+            sampling_time_s=nominal.sampling_time_s,
+        )
+    )
+    sensors = HardwareSensorModel(
+        SensorConfig(
+            encoder_ticks_per_m=2000.0,
+            accel_sigma_rad=0.015,
+            gyro_sigma_rad_s=0.025,
+            gyro_bias_rad_s=0.03,
+            delay_steps=1,
+            motor_deadband_n=0.25,
+        ),
+        seed=42,
+    )
+
+    state = np.zeros(4, dtype=np.float64)
+    max_tilt_deg = 0.0
+    dt = nominal.sampling_time_s
+    for k in range(800):
+        t = k * dt
+        if abs(t - 1.5) < dt / 2.0:
+            state[2] += 0.15
+        reading = sensors.sample(state)
+        cmd = lqg.step(reading)
+        actual_force = sensors.apply_actuator(cmd)
+        state = mismatched_plant.step_rk4(state, actual_force, dt)
+        max_tilt_deg = max(max_tilt_deg, abs(float(state[2])) * 180.0 / np.pi)
+
+    assert max_tilt_deg < 12.0
+    assert abs(float(state[2])) * 180.0 / np.pi < 2.5
+    assert abs(float(state[0])) < 0.25
+    # Online gyro bias estimate converges close to true +0.03 rad/s bias
+    assert abs(kf.estimated_gyro_bias - 0.03) < 0.012

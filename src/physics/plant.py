@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy import linalg
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,3 +170,17 @@ class InvertedPendulumPlant:
         """Return eigenvalues of the open-loop linearized dynamics."""
         a, _ = self.linearize()
         return np.asarray(np.linalg.eigvals(a), dtype=np.complex128)
+
+    def discretize(
+        self, dt: float | None = None
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Exact zero-order-hold discretization ``(Ad, Bd)`` via matrix exponential."""
+        h = self.params.sampling_time_s if dt is None else float(dt)
+        a, b = self.linearize()
+        n = a.shape[0]
+        m = b.shape[1]
+        aug = np.zeros((n + m, n + m), dtype=np.float64)
+        aug[:n, :n] = a * h
+        aug[:n, n:] = b * h
+        exp_aug = np.asarray(linalg.expm(aug), dtype=np.float64)
+        return exp_aug[:n, :n], exp_aug[:n, n:]

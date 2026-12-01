@@ -37,6 +37,131 @@ export const DEFAULT_LQR_K: readonly [number, number, number, number] = [
   -2.4494897427831632, -5.57475734438656, -60.64296988944469, -11.69651182302414,
 ];
 
+// Exact discrete ZOH DARE gain (Ts = 10 ms) used by the 5-state Kalman LQG controller & C++17 firmware
+export const DISCRETE_LQR_K: readonly [number, number, number, number] = [
+  -2.162916357083, -4.9515375821, -55.181309314078, -10.5800871914,
+];
+
+const KF_F: readonly (readonly [number, number, number, number, number])[] = [
+  [1.0, 0.009992112448, -0.00012877308, 0.000002195862, 0.0],
+  [0.0, 0.998423164822, -0.025727401657, 0.000395740715, 0.0],
+  [0.0, 0.000019690073, 1.001545921184, 0.009973638139, 0.0],
+  [0.0, 0.003933853464, 0.308921979501, 0.995247817626, 0.0],
+  [0.0, 0.0, 0.0, 0.0, 1.0],
+];
+
+const KF_G: readonly [number, number, number, number, number] = [
+  0.000052583682, 0.01051223452, -0.000131267156, -0.026225689762, 0.0,
+];
+
+const KF_L: readonly (readonly [number, number, number])[] = [
+  [0.932508599856, -0.000004341466, 0.000003449801],
+  [18.222589407734, -0.007037663721, 0.003828265659],
+  [-0.000976829787, 0.196895725599, 0.000760715583],
+  [0.001498729855, 0.135704398277, 0.970474443687],
+  [0.000657395505, -0.133591299435, 0.00009188386],
+];
+
+export interface HardwareSensorReading {
+  encoderPosM: number;
+  accelThetaRad: number;
+  gyroRateRadS: number;
+}
+
+/** Deterministic Box-Muller Gaussian helper (Mulberry32 PRNG) for repeatable noisy IMU simulation. */
+export class SensorNoiseSim {
+  private state: number;
+  readonly gyroBiasRadS = 0.03;
+  readonly accelSigmaRad = 0.015;
+  readonly gyroSigmaRadS = 0.025;
+  readonly deadbandN = 0.25;
+  private delayedForce = 0;
+
+  constructor(seed = 42) {
+    this.state = seed >>> 0;
+  }
+
+  reset(seed = 42): void {
+    this.state = seed >>> 0;
+    this.delayedForce = 0;
+  }
+
+  private nextUniform(): number {
+    this.state = (this.state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(this.state ^ (this.state >>> 15), 1 | this.state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  private nextNormal(): number {
+    const u1 = Math.max(1e-9, this.nextUniform());
+    const u2 = this.nextUniform();
+    return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+  }
+
+  sample(trueState: StateVec): HardwareSensorReading {
+    const encoderPosM = Math.round(trueState[0] * 2000) / 2000;
+    const accelThetaRad = trueState[2] + this.accelSigmaRad * this.nextNormal();
+    const gyroRateRadS = trueState[3] + this.gyroBiasRadS + this.gyroSigmaRadS * this.nextNormal();
+    return { encoderPosM, accelThetaRad, gyroRateRadS };
+  }
+
+  applyActuator(commandedForceN: number): number {
+    const applied = this.delayedForce;
+    this.delayedForce = commandedForceN;
+    return Math.abs(applied) < this.deadbandN ? 0 : applied;
+  }
+}
+
+/** 5-state Kalman Filter + discrete ZOH LQR matching firmware/include/upright_controller.hpp. */
+export class LQGController {
+  private xHat: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+  private lastCmdN = 0;
+
+  reset(): void {
+    this.xHat = [0, 0, 0, 0, 0];
+    this.lastCmdN = 0;
+  }
+
+  step(sample: HardwareSensorReading): number {
+    const xPred: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    for (let i = 0; i < 5; i += 1) {
+      const row = KF_F[i];
+      let acc = (KF_G[i] ?? 0) * this.lastCmdN;
+      if (row) {
+        for (let j = 0; j < 5; j += 1) {
+          acc += (row[j] ?? 0) * (this.xHat[j] ?? 0);
+        }
+      }
+      xPred[i] = acc;
+    }
+
+    const innov0 = sample.encoderPosM - xPred[0];
+    const innov1 = sample.accelThetaRad - xPred[2];
+    const innov2 = sample.gyroRateRadS - (xPred[3] + xPred[4]);
+
+    for (let i = 0; i < 5; i += 1) {
+      const lRow = KF_L[i];
+      if (lRow) {
+        this.xHat[i] = xPred[i] + lRow[0] * innov0 + lRow[1] * innov1 + lRow[2] * innov2;
+      }
+    }
+
+    const rawU = -(
+      DISCRETE_LQR_K[0] * this.xHat[0] +
+      DISCRETE_LQR_K[1] * this.xHat[1] +
+      DISCRETE_LQR_K[2] * this.xHat[2] +
+      DISCRETE_LQR_K[3] * this.xHat[3]
+    );
+    this.lastCmdN = clampForce(rawU);
+    return this.lastCmdN;
+  }
+
+  get estimatedGyroBias(): number {
+    return this.xHat[4];
+  }
+}
+
 export interface PidConfig {
   kp: number;
   ki: number;

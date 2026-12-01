@@ -5,8 +5,10 @@ import {
   DEFAULT_LQR_K,
   DEFAULT_PID_CONFIG,
   FORCE_LIMIT_N,
+  LQGController,
   PIDController,
   PLANT_PARAMS,
+  SensorNoiseSim,
   type StateVec,
   TIP_LIMIT_RAD,
   TS,
@@ -29,10 +31,14 @@ export default function App(): ReactElement {
 
   // --- Side-by-Side Comparison state ---
   const [raceRunning, setRaceRunning] = useState(true);
+  const [hardwareMode, setHardwareMode] = useState(false);
   const [pushStrength, setPushStrength] = useState<(typeof PUSH_STRENGTHS)[number]["id"]>("lab");
   const [racePushPulse, setRacePushPulse] = useState<-1 | 0 | 1>(0);
 
   const racePidRef = useRef(new PIDController(DEFAULT_PID_CONFIG, TS));
+  const raceLqgRef = useRef(new LQGController());
+  const racePidSensorsRef = useRef(new SensorNoiseSim(42));
+  const raceLqgSensorsRef = useRef(new SensorNoiseSim(42));
   const raceStateRef = useRef<{
     t: number;
     pidX: StateVec;
@@ -41,6 +47,7 @@ export default function App(): ReactElement {
     lqrU: number;
     pidEnergy: number;
     lqrEnergy: number;
+    estGyroBias: number;
   }>({
     t: 0,
     pidX: [0, 0, 0.15, 0],
@@ -49,6 +56,7 @@ export default function App(): ReactElement {
     lqrU: 0,
     pidEnergy: 0,
     lqrEnergy: 0,
+    estGyroBias: 0,
   });
   const [raceSnap, setRaceSnap] = useState(() => ({
     t: 0,
@@ -58,6 +66,7 @@ export default function App(): ReactElement {
     lqrU: 0,
     pidEnergy: 0,
     lqrEnergy: 0,
+    estGyroBias: 0,
   }));
 
   const pushBothRobots = useCallback(
@@ -75,6 +84,9 @@ export default function App(): ReactElement {
 
   const resetRace = useCallback(() => {
     racePidRef.current.reset();
+    raceLqgRef.current.reset();
+    racePidSensorsRef.current.reset(42);
+    raceLqgSensorsRef.current.reset(42);
     raceStateRef.current = {
       t: 0,
       pidX: [0, 0, 0, 0],
@@ -83,6 +95,7 @@ export default function App(): ReactElement {
       lqrU: 0,
       pidEnergy: 0,
       lqrEnergy: 0,
+      estGyroBias: 0,
     };
     setRaceSnap({ ...raceStateRef.current });
   }, []);
@@ -96,16 +109,41 @@ export default function App(): ReactElement {
         const lqrTipped = Math.abs(st.lqrX[2]) > TIP_LIMIT_RAD;
 
         if (!pidTipped) {
-          const uPid = racePidRef.current.computeControl(st.pidX);
-          st.pidX = stepPlant(st.pidX, uPid, TS);
-          st.pidU = uPid;
-          st.pidEnergy += uPid * uPid;
+          if (hardwareMode) {
+            const sample = racePidSensorsRef.current.sample(st.pidX);
+            const uCmd = racePidRef.current.computeControl([
+              sample.encoderPosM,
+              0,
+              sample.accelThetaRad,
+              sample.gyroRateRadS,
+            ]);
+            const uActual = racePidSensorsRef.current.applyActuator(uCmd);
+            st.pidX = stepPlant(st.pidX, uActual, TS);
+            st.pidU = uActual;
+            st.pidEnergy += uCmd * uCmd;
+          } else {
+            const uPid = racePidRef.current.computeControl(st.pidX);
+            st.pidX = stepPlant(st.pidX, uPid, TS);
+            st.pidU = uPid;
+            st.pidEnergy += uPid * uPid;
+          }
         }
         if (!lqrTipped) {
-          const uLqr = computeLqrControl(st.lqrX, DEFAULT_LQR_K);
-          st.lqrX = stepPlant(st.lqrX, uLqr, TS);
-          st.lqrU = uLqr;
-          st.lqrEnergy += uLqr * uLqr;
+          if (hardwareMode) {
+            const sample = raceLqgSensorsRef.current.sample(st.lqrX);
+            const uCmd = raceLqgRef.current.step(sample);
+            const uActual = raceLqgSensorsRef.current.applyActuator(uCmd);
+            st.lqrX = stepPlant(st.lqrX, uActual, TS);
+            st.lqrU = uActual;
+            st.lqrEnergy += uCmd * uCmd;
+            st.estGyroBias = raceLqgRef.current.estimatedGyroBias;
+          } else {
+            const uLqr = computeLqrControl(st.lqrX, DEFAULT_LQR_K);
+            st.lqrX = stepPlant(st.lqrX, uLqr, TS);
+            st.lqrU = uLqr;
+            st.lqrEnergy += uLqr * uLqr;
+            st.estGyroBias = 0;
+          }
         }
         st.t += TS;
       }
@@ -117,7 +155,7 @@ export default function App(): ReactElement {
       });
     }, 20);
     return () => window.clearInterval(id);
-  }, [tab, raceRunning]);
+  }, [tab, raceRunning, hardwareMode]);
 
   // --- Interactive Sandbox state ---
   const [sbController, setSbController] = useState<"lqr" | "pid">("lqr");
@@ -321,7 +359,21 @@ export default function App(): ReactElement {
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHardwareMode((m) => !m);
+                    resetRace();
+                  }}
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    hardwareMode
+                      ? "border-teal-600 bg-teal-50 text-teal-800"
+                      : "border-[#E5E2D9] bg-[#F9F8F4] text-stone-700 hover:bg-white"
+                  }`}
+                >
+                  {hardwareMode ? "Sensors: Noisy IMU + 10ms Delay" : "Sensors: Ideal State"}
+                </button>
                 <button
                   type="button"
                   onClick={() => setRaceRunning((r) => !r)}
@@ -345,7 +397,11 @@ export default function App(): ReactElement {
             <div className="grid gap-4 lg:grid-cols-2">
               <RobotCanvas
                 title="Classic PID Controller"
-                subtitle="Tracks tilt only — catches the fall, but drifts across the floor"
+                subtitle={
+                  hardwareMode
+                    ? "Raw noisy IMU — drifts from gyro bias and wheel slip"
+                    : "Tracks tilt only — catches the fall, drifts on floor"
+                }
                 accent="indigo"
                 xMeters={raceSnap.pidX[0]}
                 thetaRad={raceSnap.pidX[2]}
@@ -355,8 +411,12 @@ export default function App(): ReactElement {
                 onShove={pushBothRobots}
               />
               <RobotCanvas
-                title="Optimal LQR Controller"
-                subtitle="Controls tilt and wheel position together — returns to 0 m with less power"
+                title={hardwareMode ? "Kalman LQG Controller" : "Optimal LQR Controller"}
+                subtitle={
+                  hardwareMode
+                    ? "5-state Kalman filter tracks gyro bias + holds 0 m"
+                    : "Balances tilt and position together with less power"
+                }
                 accent="teal"
                 xMeters={raceSnap.lqrX[0]}
                 thetaRad={raceSnap.lqrX[2]}
@@ -374,7 +434,7 @@ export default function App(): ReactElement {
                 <div className="mt-1 flex items-baseline justify-between font-mono">
                   <span className="text-indigo-700">PID: {Math.abs(raceSnap.pidX[0]).toFixed(2)} m</span>
                   <span className="font-bold text-teal-700">
-                    LQR: {Math.abs(raceSnap.lqrX[0]).toFixed(2)} m
+                    {hardwareMode ? "LQG" : "LQR"}: {Math.abs(raceSnap.lqrX[0]).toFixed(2)} m
                   </span>
                 </div>
               </div>
@@ -382,13 +442,19 @@ export default function App(): ReactElement {
                 <div className="font-semibold text-stone-500">Cumulative Motor Effort (Σu²)</div>
                 <div className="mt-1 flex items-baseline justify-between font-mono">
                   <span className="text-indigo-700">PID: {raceSnap.pidEnergy.toFixed(0)}</span>
-                  <span className="font-bold text-teal-700">LQR: {raceSnap.lqrEnergy.toFixed(0)}</span>
+                  <span className="font-bold text-teal-700">
+                    {hardwareMode ? "LQG" : "LQR"}: {raceSnap.lqrEnergy.toFixed(0)}
+                  </span>
                 </div>
               </div>
               <div className="rounded-xl border border-[#E5E2D9] bg-white px-4 py-3 text-xs shadow-xs">
-                <div className="font-semibold text-stone-500">Plant & Actuator</div>
+                <div className="font-semibold text-stone-500">
+                  {hardwareMode ? "Online Gyro Bias Estimate (True +0.030)" : "Plant & Actuator"}
+                </div>
                 <div className="mt-1 font-mono text-stone-700">
-                  RK4 · 100 Hz · ±{FORCE_LIMIT_N.toFixed(0)} N limit
+                  {hardwareMode
+                    ? `${raceSnap.estGyroBias >= 0 ? "+" : ""}${raceSnap.estGyroBias.toFixed(4)} rad/s · 10 ms lag`
+                    : `RK4 · 100 Hz · ±${FORCE_LIMIT_N.toFixed(0)} N limit`}
                 </div>
               </div>
             </div>

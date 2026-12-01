@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_LQR_K, runStandardBenchmark, solveCareGain } from "./physics";
+import {
+  DEFAULT_LQR_K,
+  LQGController,
+  SensorNoiseSim,
+  type StateVec,
+  TS,
+  runStandardBenchmark,
+  solveCareGain,
+  stepPlant,
+} from "./physics";
 
 describe("Upright Nonlinear RK4 Physics & Python Parity", () => {
   it("matches exact Python nonlinear RK4 6-second impulse benchmark", () => {
@@ -25,5 +34,28 @@ describe("Upright Nonlinear RK4 Physics & Python Parity", () => {
     const stifferGain = solveCareGain(2400, 0.6);
     expect(stifferGain[2]).toBeLessThan(DEFAULT_LQR_K[2]);
     expect(stifferGain.every((v) => Number.isFinite(v))).toBe(true);
+  });
+
+  it("stabilizes the nonlinear robot via 5-state Kalman LQG under noisy IMU, gyro bias, and 10 ms delay", () => {
+    const lqg = new LQGController();
+    const sensors = new SensorNoiseSim(42);
+    let state: StateVec = [0, 0, 0, 0];
+    let maxDeg = 0;
+
+    for (let k = 0; k < 600; k += 1) {
+      if (k === 100) {
+        state = [state[0], state[1], state[2] + 0.15, state[3]];
+      }
+      const reading = sensors.sample(state);
+      const cmd = lqg.step(reading);
+      const actualForce = sensors.applyActuator(cmd);
+      state = stepPlant(state, actualForce, TS);
+      maxDeg = Math.max(maxDeg, Math.abs((state[2] * 180) / Math.PI));
+    }
+
+    expect(maxDeg).toBeLessThan(12);
+    expect(Math.abs(state[2])).toBeLessThan(0.05);
+    expect(Math.abs(state[0])).toBeLessThan(0.2);
+    expect(Math.abs(lqg.estimatedGyroBias - 0.03)).toBeLessThan(0.015);
   });
 });
