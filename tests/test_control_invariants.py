@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -155,3 +156,32 @@ def test_lqg_survives_noisy_imu_gyro_bias_delay_deadband_and_mass_mismatch() -> 
     assert abs(float(state[0])) < 0.25
     # Online gyro bias estimate converges close to true +0.03 rad/s bias
     assert abs(kf.estimated_gyro_bias - 0.03) < 0.012
+
+
+def _parse_cpp_numbers(block: str) -> list[float]:
+    return [float(tok) for tok in re.findall(r"[-+]?\d+\.\d+(?:[eE][-+]?\d+)?|[-+]?\d+\.0", block)]
+
+
+def test_cpp17_firmware_header_matches_python_lqg_gains() -> None:
+    header = (ROOT / "firmware" / "include" / "upright_controller.hpp").read_text(encoding="utf-8")
+    params = PlantParams.from_json(ROOT / "config" / "plant.json")
+    plant = InvertedPendulumPlant(params)
+    ad, bd = plant.discretize()
+    dlqr = LQRController.from_config(ad, bd, _load_json(ROOT / "config" / "lqr.json"), discrete=True)
+    kf = StateKalmanFilter(ad, bd)
+
+    k_block = re.search(r"kLqrGain\s*=\s*\{(.*?)\};", header, re.S)
+    f_block = re.search(r"kF\s*=\s*\{\{(.*?)\}\};", header, re.S)
+    g_block = re.search(r"kG\s*=\s*\{(.*?)\};", header, re.S)
+    l_block = re.search(r"kL\s*=\s*\{\{(.*?)\}\};", header, re.S)
+    assert k_block and f_block and g_block and l_block
+
+    cpp_k = np.array(_parse_cpp_numbers(k_block.group(1)), dtype=np.float64)
+    cpp_f = np.array(_parse_cpp_numbers(f_block.group(1)), dtype=np.float64).reshape(5, 5)
+    cpp_g = np.array(_parse_cpp_numbers(g_block.group(1)), dtype=np.float64)
+    cpp_l = np.array(_parse_cpp_numbers(l_block.group(1)), dtype=np.float64).reshape(5, 3)
+
+    assert np.allclose(cpp_k, dlqr.K[0], atol=1e-10)
+    assert np.allclose(cpp_f, kf.F, atol=1e-10)
+    assert np.allclose(cpp_g, kf.G[:, 0], atol=1e-10)
+    assert np.allclose(cpp_l, kf.L, atol=1e-10)
