@@ -143,7 +143,7 @@ export class LQGController {
     for (let i = 0; i < 5; i += 1) {
       const lRow = KF_L[i];
       if (lRow) {
-        this.xHat[i] = xPred[i] + lRow[0] * innov0 + lRow[1] * innov1 + lRow[2] * innov2;
+        this.xHat[i] = (xPred[i] ?? 0) + lRow[0] * innov0 + lRow[1] * innov1 + lRow[2] * innov2;
       }
     }
 
